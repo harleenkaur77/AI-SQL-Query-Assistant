@@ -18,6 +18,20 @@ The main idea behind this project is to make working with databases easier, espe
 - **Data Export:** Download query results in CSV and Excel formats.
 - **Interactive Dashboard:** A simple interface built with Streamlit for managing database operations.
 
+## Application Preview
+
+### Home Page
+![Home Page](screenshots/home.png)
+
+### SQL Workspace
+![SQL Workspace](screenshots/sql-workspace.png)
+
+### Query Results
+![Query Results](screenshots/query-results.png)
+
+### Analytics Dashboard
+![Analytics Dashboard](screenshots/analytics.png)
+
 ## Technologies Used
 
 - Python
