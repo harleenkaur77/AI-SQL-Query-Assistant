@@ -45,23 +45,35 @@ The main idea behind this project is to make working with databases easier, espe
 
 ## Project Structure
 
-AI SQL Query Assistant/
+```text
+AI-SQL-Query-Assistant/
 │
 ├── .streamlit/
+│   └── config.toml
+│
 ├── assets/
 │   └── style.css
+│
 ├── database/
 │   └── company_database.db
+│
+├── screenshots/
+│   ├── home.png
+│   ├── sql-workspace.png
+│   ├── query-results.png
+│   └── analytics.png
+│
 ├── utils/
 │   ├── ai_engine.py
 │   ├── database.py
 │   └── sql_validator.py
 │
 ├── app.py
-├── requirements.txt
 ├── README.md
+├── requirements.txt
+├── .env.example
 └── .gitignore
-
+```
 
 ## Getting Started
 
