@@ -7,10 +7,17 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
-BROKER_URL = os.getenv(
-    "BROKER_URL",
-    "http://127.0.0.1:8000"
-).rstrip("/")
+try:
+    import streamlit as st
+    BROKER_URL = st.secrets.get(
+        "BROKER_URL",
+        os.getenv("BROKER_URL", "http://127.0.0.1:8000")
+    ).rstrip("/")
+except Exception:
+    BROKER_URL = os.getenv(
+        "BROKER_URL",
+        "http://127.0.0.1:8000"
+    ).rstrip("/")
 
 
 def broker_request(method, endpoint, token=None, data=None):
