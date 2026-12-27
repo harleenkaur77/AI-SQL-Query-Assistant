@@ -26,3 +26,13 @@ Thumbs.db
 # Temporary files
 *.log
 *.tmp
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Build and test files
+.pytest_cache/
+.coverage
+htmlcov/

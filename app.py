@@ -4,6 +4,19 @@ import plotly.express as px
 import sqlite3
 import tempfile
 import os
+import time
+
+from utils.broker_client import (
+    get_user_profile,
+    create_pairing,
+    get_user_connections,
+    submit_query,
+    get_query_status,
+    # Admin Dashboard
+    get_admin_overview,
+    get_admin_users,
+    get_admin_login_activities,
+)
 
 from pathlib import Path
 
@@ -11,16 +24,18 @@ from utils.database import (
     execute_query_with_columns,
     get_database_schema,
     get_database_tables,
-    get_mysql_connection,
-    get_mysql_database_schema,
-    get_mysql_database_tables,
-    execute_mysql_query_with_columns,
     DB_PATH,
 )
 
 from utils.ai_engine import generate_sql
 from utils.sql_validator import validate_sql
 from io import BytesIO
+from utils.auth_ui import initialize_auth, show_auth_page, show_logout_button
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent / "broker" / ".env")
+
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 
 # =====================================================
 # PAGE CONFIGURATION
@@ -115,10 +130,22 @@ st.markdown(
     transform: translateY(-2px);
 }
 
+/* Push footer towards bottom of page */
+.stMainBlockContainer {
+    min-height: calc(100vh - 2rem);
+    display: flex;
+    flex-direction: column;
+}
+
+/* Footer positioning */
+div[data-testid="stElementContainer"]:has(.app-footer) {
+    margin-top: auto;
+}
+
 .app-footer {
     text-align: center;
-    padding: 35px 15px;
-    margin-top: 45px;
+    padding: 35px 15px 20px;
+    margin-top: 40px;
     border-top: 1px solid rgba(128,128,128,0.2);
 }
 
@@ -131,6 +158,12 @@ st.markdown(
     font-size: 14px;
     line-height: 1.8;
     opacity: 0.75;
+}
+
+.app-footer .copyright {
+    font-size: 12px;
+    opacity: 0.5;
+    margin-top: 18px;
 }
 
 .stDataFrame {
@@ -158,7 +191,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
 # =====================================================
 # SESSION STATE
 # =====================================================
@@ -166,9 +198,11 @@ st.markdown(
 defaults = {
     "uploaded_db_path": None,
     "active_db_path": None,
+    "pairing_code": None,
+    "selected_connection_id": None,
+    "available_connections": [],
     "database_name": None,
     "database_type": None,
-    "mysql_config": None,
     "query_history": [],
     "generated_sql": "",
     "last_question": "",
@@ -183,6 +217,34 @@ for key, value in defaults.items():
 
     if key not in st.session_state:
         st.session_state[key] = value
+
+# =====================================================
+# USER AUTHENTICATION
+# =====================================================
+
+initialize_auth()
+
+if not st.session_state.session_token:
+
+    show_auth_page()
+    st.stop()
+
+try:
+
+    user_profile = get_user_profile(st.session_state.session_token)
+
+    st.session_state.username = user_profile.get("username", st.session_state.username)
+
+    st.session_state.user_email = user_profile.get("email", "").lower().strip()
+
+except Exception:
+
+    st.session_state.session_token = None
+    st.session_state.username = None
+    st.session_state.user_email = None
+
+    show_auth_page()
+    st.stop()
 
 
 # =====================================================
@@ -269,7 +331,7 @@ def connect_sample_database():
 
         st.session_state.uploaded_db_path = None
         st.session_state.active_db_path = str(DB_PATH)
-        st.session_state.mysql_config = None
+
         st.session_state.database_name = "Sample Company Database"
         st.session_state.database_type = "Sample SQLite"
         st.session_state.page = "Home"
@@ -300,7 +362,7 @@ def connect_uploaded_database(uploaded_file):
 
         st.session_state.uploaded_db_path = temp_path
         st.session_state.active_db_path = temp_path
-        st.session_state.mysql_config = None
+
         st.session_state.database_name = uploaded_file.name
         st.session_state.database_type = "Custom SQLite"
         st.session_state.page = "Home"
@@ -327,54 +389,6 @@ def connect_uploaded_database(uploaded_file):
 
 
 # =====================================================
-# MYSQL CONNECTION
-# =====================================================
-
-
-def connect_mysql_database(config):
-
-    connection = None
-
-    try:
-
-        connection = get_mysql_connection(config)
-
-        connection.close()
-        connection = None
-
-        old_path = st.session_state.uploaded_db_path
-
-        if old_path and os.path.exists(old_path):
-
-            try:
-                os.remove(old_path)
-            except OSError:
-                pass
-
-        st.session_state.uploaded_db_path = None
-        st.session_state.active_db_path = None
-        st.session_state.mysql_config = config
-        st.session_state.database_name = config["database"]
-        st.session_state.database_type = "MySQL"
-        st.session_state.page = "Home"
-
-        reset_query_state()
-
-        st.success("MySQL database connected successfully!")
-
-        st.rerun()
-
-    except Exception as e:
-
-        st.error(f"MySQL Connection Failed: {e}")
-
-    finally:
-
-        if connection and connection.is_connected():
-            connection.close()
-
-
-# =====================================================
 # DISCONNECT DATABASE
 # =====================================================
 
@@ -385,7 +399,6 @@ def disconnect_database():
 
     st.session_state.active_db_path = None
     st.session_state.uploaded_db_path = None
-    st.session_state.mysql_config = None
     st.session_state.database_name = None
     st.session_state.database_type = None
     st.session_state.page = "Home"
@@ -411,7 +424,53 @@ def get_schema():
 
     if is_mysql_database():
 
-        return get_mysql_database_schema(st.session_state.mysql_config)
+        database_name = st.session_state.database_name
+
+        if not database_name:
+            raise Exception("No MySQL database selected.")
+
+        safe_database_name = database_name.replace("'", "''")
+
+        query = f"""
+            SELECT
+                TABLE_NAME,
+                COLUMN_NAME,
+                COLUMN_TYPE,
+                IS_NULLABLE,
+                COLUMN_KEY
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = '{safe_database_name}'
+            ORDER BY TABLE_NAME, ORDINAL_POSITION
+        """
+
+        rows, columns = run_active_query(query)
+
+        schema = {}
+
+        for row in rows:
+            table_name = row[0]
+            column_name = row[1]
+            column_type = row[2]
+            nullable = row[3]
+            key = row[4]
+
+            if table_name not in schema:
+                schema[table_name] = []
+
+            schema[table_name].append(
+                f"{column_name} {column_type} "
+                f"{'PRIMARY KEY' if key == 'PRI' else ''} "
+                f"{'NOT NULL' if nullable == 'NO' else 'NULL'}"
+            )
+
+        schema_text = ""
+
+        for table_name, table_columns in schema.items():
+            schema_text += f"\nCREATE TABLE {table_name} (\n"
+            schema_text += ",\n".join(table_columns)
+            schema_text += "\n);\n"
+
+        return schema_text
 
     db_path = get_active_database()
 
@@ -425,7 +484,24 @@ def get_database_tables_for_active_connection():
 
     if is_mysql_database():
 
-        return get_mysql_database_tables(st.session_state.mysql_config)
+        database_name = st.session_state.database_name
+
+        if not database_name:
+            raise Exception("No MySQL database selected.")
+
+        safe_database_name = database_name.replace("'", "''")
+
+        query = f"""
+            SELECT TABLE_NAME
+            FROM INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = '{safe_database_name}'
+            AND TABLE_TYPE = 'BASE TABLE'
+            ORDER BY TABLE_NAME
+        """
+
+        rows, columns = run_active_query(query)
+
+        return [row[0] for row in rows]
 
     db_path = get_active_database()
 
@@ -452,31 +528,41 @@ def get_table_columns(table_name):
 
     if is_mysql_database():
 
-        connection = None
+        database_name = st.session_state.database_name
 
-        try:
+        if not database_name:
+            raise Exception("No MySQL database selected.")
 
-            connection = get_mysql_connection(st.session_state.mysql_config)
+        safe_database_name = database_name.replace("'", "''")
+        safe_table_name = table_name.replace("'", "''")
 
-            cursor = connection.cursor()
+        query = f"""
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = '{safe_database_name}'
+            AND TABLE_NAME = '{safe_table_name}'
+            ORDER BY ORDINAL_POSITION
+        """
 
-            cursor.execute(
-                """
-                SELECT COLUMN_NAME
-                FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = %s
-                AND TABLE_NAME = %s
-                ORDER BY ORDINAL_POSITION
-            """,
-                (st.session_state.mysql_config["database"], table_name),
-            )
+        rows, columns = run_active_query(query)
 
-            return [row[0] for row in cursor.fetchall()]
+        return [row[0] for row in rows]
 
-        finally:
+    db_path = get_active_database()
 
-            if connection and connection.is_connected():
-                connection.close()
+    safe_table = quote_identifier(table_name)
+
+    connection = sqlite3.connect(
+        Path(db_path).resolve().as_uri() + "?mode=ro", uri=True
+    )
+
+    try:
+        column_info = connection.execute(f"PRAGMA table_info({safe_table})").fetchall()
+
+        return [col[1] for col in column_info]
+
+    finally:
+        connection.close()
 
     db_path = get_active_database()
 
@@ -505,7 +591,41 @@ def run_active_query(query):
 
     if is_mysql_database():
 
-        return execute_mysql_query_with_columns(query, st.session_state.mysql_config)
+        connection_id = st.session_state.selected_connection_id
+
+        if not connection_id:
+            raise Exception("Please select a paired MySQL connector first.")
+
+        # Submit query to Broker
+        response = submit_query(st.session_state.session_token, connection_id, query)
+
+        query_id = response["query_id"]
+
+        # Wait for connector result
+        with st.spinner("Executing query on your local MySQL database..."):
+
+            for _ in range(60):
+
+                status_response = get_query_status(
+                    st.session_state.session_token, query_id
+                )
+
+                status = status_response.get("status")
+
+                if status == "completed":
+
+                    result_data = status_response.get("result", {}).get("data", {})
+
+                    return (result_data.get("rows", []), result_data.get("columns", []))
+
+                elif status == "failed":
+
+                    error = status_response.get("result", {}).get("error")
+                    raise Exception(error or "Query execution failed.")
+
+                time.sleep(1)
+
+        raise TimeoutError("Query execution timed out. Check your local connector.")
 
     return execute_query_with_columns(query, get_active_database())
 
@@ -639,54 +759,101 @@ with st.sidebar:
 
             connect_sample_database()
 
-    # -------------------------------------------------
-    # MYSQL CONNECTION
+        # -------------------------------------------------
+    # MYSQL LOCAL CONNECTOR
     # -------------------------------------------------
 
     elif database_choice == "MySQL":
 
-        st.markdown("#### Connect MySQL Database")
+        st.markdown("#### Connect Your Local MySQL")
 
-        with st.form("mysql_connection_form"):
+        st.info(
+            "Connect your own computer's MySQL database " "through the Local Connector."
+        )
 
-            mysql_host = st.text_input("Host", value="localhost")
+        if st.button("🔗 Generate Pairing Code", use_container_width=True):
 
-            mysql_port = st.number_input(
-                "Port", min_value=1, max_value=65535, value=3306
+            try:
+                response = create_pairing(st.session_state.session_token)
+
+                st.session_state.pairing_code = response["pairing_code"]
+
+                st.success("Pairing code generated successfully!")
+
+            except Exception as e:
+                st.error(f"Pairing failed: {e}")
+
+        if st.session_state.get("pairing_code"):
+
+            st.markdown("### Your Pairing Code")
+
+            st.code(st.session_state.pairing_code)
+
+            st.caption("This code expires in 10 minutes " "and can only be used once.")
+
+            st.warning(
+                "Run the Local Connector on your computer "
+                "and enter this pairing code."
             )
 
-            mysql_user = st.text_input("Username", value="root")
+        st.divider()
 
-            mysql_password = st.text_input(
-                "Password",
-                type="password",
-                autocomplete="off",
-                key="mysql_password_input"
+        st.markdown("#### Paired Connectors")
+
+        if st.button("🔄 Refresh Connections", use_container_width=True):
+
+            try:
+                response = get_user_connections(st.session_state.session_token)
+
+                st.session_state.available_connections = response.get("connections", [])
+
+                st.success("Connections refreshed successfully!")
+
+            except Exception as e:
+                st.error(f"Unable to fetch connections: {e}")
+
+        if st.session_state.available_connections:
+
+            connections = st.session_state.available_connections
+
+            connection_options = {
+                f"{c.get('database_name') or 'Database not synced'} "
+                f"({c['connection_id'][:8]}...)": c["connection_id"]
+                for c in connections
+            }
+
+            selected_label = st.selectbox(
+                "Select Paired Connector",
+                options=list(connection_options.keys()),
+                key="paired_connector_selector",
             )
 
-            mysql_database = st.text_input("Database Name", value="")
+            st.session_state.selected_connection_id = connection_options[selected_label]
 
-            mysql_submit = st.form_submit_button(
-                "🔌 Connect MySQL", use_container_width=True
+            selected_connection = next(
+                (
+                    c
+                    for c in connections
+                    if c["connection_id"] == st.session_state.selected_connection_id
+                ),
+                None,
             )
 
-            if mysql_submit:
+            if selected_connection:
+                st.session_state.database_name = selected_connection.get(
+                    "database_name"
+                )
 
-                if not mysql_user or not mysql_database:
+                st.session_state.database_type = "MySQL"
 
-                    st.error("Username and database name are required.")
+            st.success("MySQL Connector selected!")
 
-                else:
+        else:
+            st.info("Click Refresh Connections to load paired devices.")
 
-                    mysql_config = {
-                        "host": mysql_host,
-                        "port": mysql_port,
-                        "user": mysql_user,
-                        "password": mysql_password,
-                        "database": mysql_database,
-                    }
-
-                    connect_mysql_database(mysql_config)
+    # -------------------------------------------------
+    # MYSQL CONNECTION
+    # -------------------------------------------------
 
     st.divider()
 
@@ -714,11 +881,70 @@ with st.sidebar:
 
         st.caption("Connect a database to start querying.")
 
-    st.divider()
+    st.sidebar.divider()
 
-    st.caption("Currently Supported: SQLite | MySQL")
+# =====================================================
+# ADMIN DASHBOARD NAVIGATION
+# =====================================================
 
-    st.caption("Powered by Gemini AI")
+if st.session_state.get("user_email", "").lower() == ADMIN_EMAIL and ADMIN_EMAIL:
+
+    # st.divider()
+
+    if st.button(
+        "🛡️ Admin Dashboard", use_container_width=True, key="admin_dashboard_nav"
+    ):
+        st.session_state.page = "Admin Dashboard"
+        st.rerun()
+
+
+# =====================================================
+# ACCOUNT SECTION - SIDEBAR FOOTER
+# =====================================================
+
+show_logout_button()
+
+# =====================================================
+# TECHNOLOGY FOOTER
+# =====================================================
+
+st.sidebar.html("""
+    <div style="
+        margin-top: 5px;
+        padding: 8px 5px;
+        text-align: center;
+        border-top: 1px solid #334155;
+    ">
+
+        <p style="
+            color: #94a3b8;
+            font-size: 10px;
+            letter-spacing: 1px;
+            margin-bottom: 5px;
+        ">
+            CURRENTLY SUPPORTED
+        </p>
+
+        <p style="
+            color: #e2e8f0;
+            font-size: 12px;
+            font-weight: 600;
+            margin: 0;
+        ">
+            SQLite | MySQL
+        </p>
+
+        <p style="
+            color: #64748b;
+            font-size: 11px;
+            margin-top: 5px;
+            margin-bottom: 0;
+        ">
+            ✨ Powered by Gemini AI
+        </p>
+
+    </div>
+""")
 
 
 # =====================================================
@@ -842,12 +1068,19 @@ if st.session_state.page == "Home":
 
     st.html("""
     <div class="app-footer">
+
         <h4>🤖 AI SQL Assistant</h4>
+
         <p>
             Built with Python, Streamlit, MySQL, SQLite and Gemini AI.
             <br>
             Intelligent SQL generation made simple.
         </p>
+
+        <p class="copyright">
+            © 2026 AI SQL Assistant. All Rights Reserved.
+        </p>
+
     </div>
     """)
 
@@ -1625,6 +1858,90 @@ elif st.session_state.page == "Query History":
 
                     st.rerun()
 
+# =====================================================
+# ADMIN DASHBOARD
+# =====================================================
+
+if st.session_state.page == "Admin Dashboard":
+
+    # Extra frontend access protection
+    if not ADMIN_EMAIL or st.session_state.get("user_email", "").lower() != ADMIN_EMAIL:
+        st.error("Access denied. Admin privileges required.")
+        st.session_state.page = "Home"
+        st.stop()
+
+    st.title("🛡️ Admin Dashboard")
+
+    st.caption("Monitor users, authentication and platform activity.")
+
+    if st.button("← Back to Home"):
+        st.session_state.page = "Home"
+        st.rerun()
+
+    try:
+
+        with st.spinner("Loading admin dashboard..."):
+
+            overview = get_admin_overview(st.session_state.session_token)
+
+            users = get_admin_users(st.session_state.session_token)
+
+            activities = get_admin_login_activities(st.session_state.session_token)
+
+        # ---------------------------------------------
+        # OVERVIEW
+        # ---------------------------------------------
+
+        st.subheader("📊 Platform Overview")
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        col1.metric("Total Users", overview["total_users"])
+        col2.metric("Active Sessions", overview["active_sessions"])
+        col3.metric("Successful Logins", overview["successful_logins"])
+        col4.metric("Failed Logins", overview["failed_logins"])
+
+        st.divider()
+
+        # ---------------------------------------------
+        # REGISTERED USERS
+        # ---------------------------------------------
+
+        st.subheader("👥 Registered Users")
+
+        if users:
+
+            users_df = pd.DataFrame(users)
+
+            st.dataframe(users_df, use_container_width=True, hide_index=True)
+
+        else:
+
+            st.info("No registered users found.")
+
+        st.divider()
+
+        # ---------------------------------------------
+        # LOGIN ACTIVITIES
+        # ---------------------------------------------
+
+        st.subheader("🔐 Login Activity")
+
+        if activities:
+
+            activities_df = pd.DataFrame(activities)
+
+            st.dataframe(activities_df, use_container_width=True, hide_index=True)
+
+        else:
+
+            st.info("No login activity found.")
+
+    except Exception as e:
+
+        st.error(f"Unable to load Admin Dashboard: {e}")
+
+        st.caption("Please check your admin permissions and backend connection.")
 
 # =====================================================
 # GLOBAL FOOTER

@@ -5,3 +5,15 @@ google-genai
 python-dotenv
 mysql-connector-python
 openpyxl
+streamlit-cookies-controller
+
+fastapi
+uvicorn[standard]
+sqlalchemy
+requests
+passlib[bcrypt]
+python-jose[cryptography]
+
+psycopg2-binary
+argon2-cffi
+sqlglot
