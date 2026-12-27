@@ -6,3 +6,4 @@ python-dotenv
 pydantic
 argon2-cffi
 sqlglot
+requests
